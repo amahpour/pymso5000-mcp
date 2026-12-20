@@ -38,6 +38,7 @@ set a static IP via environment variable if preferred:
 ```bash
 export RIGOL_MSO5000_IP=10.0.0.123   # optional, auto-discovers if not set
 export RIGOL_MSO5000_PORT=5555        # optional, defaults to 5555
+export RIGOL_MSO5000_TIMEOUT=10       # optional, seconds to wait for the scope, defaults to 10
 ```
 
 Then add the MCP server to your editor/agent:

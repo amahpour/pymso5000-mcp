@@ -6,9 +6,7 @@ This script will automatically find your Rigol MSO5000 oscilloscope on the netwo
 The MSO5000 uses raw TCP sockets on port 5555 (not VISA).
 """
 
-import sys
 import socket
-import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
@@ -24,30 +22,13 @@ def get_local_network():
         return "192.168.1"
 
 
-def ping_ip(ip):
-    """Ping a single IP address"""
+def test_mso5000_connection(ip, port=5555, connect_timeout=3.0, read_timeout=3.0):
+    """Return the *IDN? reply if ip:port is a Rigol MSO5000, else False."""
     try:
-        result = subprocess.run(
-            ["ping", "-c", "1", "-W", "1", ip],
-            capture_output=True,
-            text=True,
-            timeout=2
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
-
-
-def test_mso5000_connection(ip, port=5555):
-    """Test if IP has an MSO5000 oscilloscope via raw TCP SCPI"""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(3)
-        sock.connect((ip, port))
-        sock.sendall(b"*IDN?\n")
-        response = sock.recv(4096).decode("utf-8", errors="ignore").strip()
-        sock.close()
-
+        with socket.create_connection((ip, port), timeout=connect_timeout) as sock:
+            sock.settimeout(read_timeout)
+            sock.sendall(b"*IDN?\n")
+            response = sock.recv(4096).decode("utf-8", errors="ignore").strip()
         if "RIGOL" in response.upper() and "MSO5" in response.upper():
             return response
         return False
@@ -55,52 +36,31 @@ def test_mso5000_connection(ip, port=5555):
         return False
 
 
-def find_mso5000():
-    """Find MSO5000 on the network"""
-    print("Searching for Rigol MSO5000 on the network...")
-    print("This may take a minute...")
+def find_mso5000(verbose=False, port=5555):
+    """Find an MSO5000 by asking every host on the local /24 for *IDN? on port 5555.
 
+    Hosts are tried in parallel with short timeouts, so a scan takes a few
+    seconds. Nothing is printed unless verbose: the MCP server imports this,
+    and its stdout is the MCP protocol stream.
+    """
+    say = print if verbose else (lambda *args, **kwargs: None)
     network_base = get_local_network()
-    print(f"Scanning network: {network_base}.x")
+    say(f"Scanning {network_base}.1-254 on port {port}...")
 
-    # First, find responsive hosts
-    print("\nStep 1: Finding responsive hosts...")
-    responsive_ips = []
-
-    with ThreadPoolExecutor(max_workers=50) as executor:
-        futures = {}
-        for i in range(1, 255):
-            ip = f"{network_base}.{i}"
-            futures[executor.submit(ping_ip, ip)] = ip
-
+    ips = [f"{network_base}.{i}" for i in range(1, 255)]
+    with ThreadPoolExecutor(max_workers=64) as executor:
+        futures = {
+            executor.submit(test_mso5000_connection, ip, port, 0.5, 2.0): ip for ip in ips
+        }
         for future in as_completed(futures):
-            ip = futures[future]
-            if future.result():
-                responsive_ips.append(ip)
-                print(f"  Found: {ip}")
+            device_id = future.result()
+            if device_id:
+                executor.shutdown(wait=False, cancel_futures=True)
+                ip = futures[future]
+                say(f"Found MSO5000 at {ip}: {device_id}")
+                return ip, device_id
 
-    if not responsive_ips:
-        print("No responsive hosts found. Check your network connection.")
-        return None
-
-    print(f"\nFound {len(responsive_ips)} responsive hosts")
-
-    # Second, test each for MSO5000
-    print("\nStep 2: Testing for MSO5000 devices...")
-
-    for ip in responsive_ips:
-        print(f"  Testing {ip}...", end=" ")
-        device_id = test_mso5000_connection(ip)
-        if device_id:
-            print(f"FOUND MSO5000!")
-            print(f"\nDevice Information:")
-            print(f"  IP Address: {ip}")
-            print(f"  Device ID: {device_id}")
-            return ip, device_id
-        else:
-            print("no")
-
-    print("\nNo MSO5000 found on the network.")
+    say("No MSO5000 found on the network.")
     return None
 
 
@@ -117,7 +77,7 @@ def main():
     print("Rigol MSO5000 Network Discovery")
     print("=" * 40)
 
-    result = find_mso5000()
+    result = find_mso5000(verbose=True)
 
     if result:
         ip, device_id = result

@@ -13,6 +13,7 @@ from fastmcp import FastMCP
 import csv
 import logging
 import os
+import socket
 import time
 from typing import Optional, Dict, Any, List
 
@@ -39,6 +40,17 @@ logger = logging.getLogger(__name__)
 # Configuration
 DEFAULT_IP = os.environ.get("RIGOL_MSO5000_IP")
 DEFAULT_PORT = int(os.environ.get("RIGOL_MSO5000_PORT", "5555"))
+
+# Seconds to wait for the scope on any socket call (connect, send, receive).
+# The pymso5000/labdevices socket has no timeout of its own, so a scope that
+# rebooted or dropped off the LAN made the next query block forever. This
+# process talks only to the scope (MCP runs over stdio), so a process-wide
+# default is the simplest way to cover the library's socket.
+SCPI_TIMEOUT = float(os.environ.get("RIGOL_MSO5000_TIMEOUT", "10"))
+socket.setdefaulttimeout(SCPI_TIMEOUT)
+
+# (ip, port) of the last successful connection, reused to reconnect.
+last_address: Optional[tuple] = None
 
 # Output directory for waveform data files
 OUTPUT_DIR = os.environ.get(
@@ -83,10 +95,94 @@ def _ensure_output_dir():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
+def _close_socket(scope):
+    """Close a scope's socket without blocking or raising, even if it is dead."""
+    try:
+        scope._scpi._socket.close()
+    except Exception:
+        pass
+    scope._scpi._socket = None  # makes the library's own disconnect a no-op
+
+
+def _drop_connection():
+    """Forget the current connection; the next tool call reconnects."""
+    global current_scope
+    scope, current_scope = current_scope, None
+    if scope:
+        _close_socket(scope)
+
+
+def _guard(scope):
+    """Drop the connection when any SCPI call on this scope fails.
+
+    After a timeout the scope may still send its late answer, which the next
+    query would read as its own. Dropping the socket prevents that.
+    """
+    scpi = scope._scpi
+    for name in ("scpiQuery", "scpiCommand"):
+        call = getattr(scpi, name)
+
+        def guarded(cmd, _call=call):
+            try:
+                return _call(cmd)
+            except (OSError, IndexError, UnicodeDecodeError) as e:
+                # IndexError: the library reads an empty string when the peer closes.
+                _drop_connection()
+                reason = "timed out" if isinstance(e, socket.timeout) else f"{type(e).__name__}: {e}"
+                raise RuntimeError(
+                    f"Scope did not answer {cmd!r} ({reason}); "
+                    "connection dropped, the next call reconnects."
+                ) from e
+
+        setattr(scpi, name, guarded)
+
+
+def _open(ip_address: str, port: int) -> MSO5000:
+    """Connect to the scope at ip_address:port and make it the current one."""
+    global current_scope, last_address
+    _drop_connection()
+    scope = MSO5000(address=ip_address, port=port)
+    try:
+        scope.connect()
+    except Exception:
+        _close_socket(scope)
+        raise
+    _guard(scope)
+    current_scope = scope
+    last_address = (ip_address, port)
+    return scope
+
+
+def _auto_connect(port: Optional[int] = None) -> MSO5000:
+    """Connect to the last good address or RIGOL_MSO5000_IP, else scan the LAN.
+
+    A given port overrides the remembered and configured ones.
+    """
+    tried = []
+    for known in (last_address, (DEFAULT_IP, DEFAULT_PORT)):
+        if not known or not known[0]:
+            continue
+        address = (known[0], port or known[1])
+        if address in tried:
+            continue
+        tried.append(address)
+        try:
+            return _open(*address)
+        except Exception as e:
+            logger.warning(f"Connecting to {address[0]}:{address[1]} failed: {e}")
+    port = port or DEFAULT_PORT
+    found = find_mso5000(port=port)
+    if found is None:
+        raise RuntimeError(
+            "No MSO5000 answered on the LAN. Check that the scope is on, or set RIGOL_MSO5000_IP."
+        )
+    return _open(found[0], port)
+
+
 def _require_connection():
-    """Raise if no scope is connected."""
+    """Connect on demand: on first use, or after a dropped connection."""
     if not current_scope:
-        raise RuntimeError("No oscilloscope connected. Use connect() first.")
+        _auto_connect()
 
 
 def _safe_get_sweep_mode():
@@ -200,46 +296,20 @@ def connect(ip_address: str = None, port: int = None) -> Dict[str, Any]:
     Returns:
         Dict with connection status and device info.
     """
-    global current_scope
-
     try:
-        # Close existing connection
-        if current_scope:
-            try:
-                current_scope.disconnect()
-            except Exception:
-                pass
-            current_scope = None
-
-        # Determine IP
         if ip_address is None:
-            ip_address = DEFAULT_IP
-        if ip_address is None:
-            result = find_mso5000()
-            if result is None:
-                return {
-                    "status": "failed",
-                    "error": "No IP configured and auto-discovery failed. Set RIGOL_MSO5000_IP.",
-                }
-            ip_address = result[0]
-
-        if port is None:
-            port = DEFAULT_PORT
-
-        # Create and connect
-        current_scope = MSO5000(address=ip_address, port=port)
-        current_scope.connect()
-
-        device_info = current_scope.identify()
-
+            scope = _auto_connect(port)
+        else:
+            scope = _open(ip_address, port or DEFAULT_PORT)
+        ip_address, port = last_address
         return {
             "status": "connected",
             "ip": ip_address,
             "port": port,
-            "device_info": device_info,
+            "device_info": scope.identify(),
         }
     except Exception as e:
-        current_scope = None
+        _drop_connection()
         logger.error(f"Connection failed: {e}")
         return {"status": "failed", "error": str(e)}
 
